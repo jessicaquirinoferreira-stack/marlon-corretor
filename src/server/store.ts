@@ -41,13 +41,24 @@ export interface AdminCredentialRecord {
   updatedAt: string;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const DATA_DIR = IS_VERCEL
+  ? path.join('/tmp', 'marlon-imoveis-data')
+  : path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 const ADMIN_AUTH_PATH = path.join(DATA_DIR, 'admin-auth.json');
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+let memoryStore: StoreData | null = null;
+let memoryAdminCred: AdminCredentialRecord | null = null;
+
+function ensureDataDir(): boolean {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -71,35 +82,58 @@ function defaultStore(): StoreData {
 }
 
 export function readStore(): StoreData {
-  ensureDataDir();
-  if (!fs.existsSync(STORE_PATH)) {
-    const initial = defaultStore();
-    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
-    return initial;
+  const dirReady = ensureDataDir();
+  if (dirReady && fs.existsSync(STORE_PATH)) {
+    try {
+      const raw = fs.readFileSync(STORE_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoreData>;
+      const normalized: StoreData = {
+        settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+        content: { ...DEFAULT_CONTENT, ...(parsed.content || {}) },
+        developments: Array.isArray(parsed.developments) ? parsed.developments : [],
+        landingPages: Array.isArray(parsed.landingPages) ? parsed.landingPages : [],
+        leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+        leadActivities: Array.isArray(parsed.leadActivities) ? parsed.leadActivities : [],
+        socials:
+          Array.isArray(parsed.socials) && parsed.socials.length > 0
+            ? parsed.socials
+            : DEFAULT_SOCIALS.map((s) => ({ ...s })),
+        integrations: { ...DEFAULT_INTEGRATIONS, ...(parsed.integrations || {}) },
+        analyticsEvents: Array.isArray(parsed.analyticsEvents) ? parsed.analyticsEvents : [],
+        auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+      };
+      memoryStore = normalized;
+      return normalized;
+    } catch {
+      // fall through to memory or default
+    }
   }
-  try {
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreData>;
-    return {
-      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
-      content: { ...DEFAULT_CONTENT, ...(parsed.content || {}) },
-      developments: Array.isArray(parsed.developments) ? parsed.developments : [],
-      landingPages: Array.isArray(parsed.landingPages) ? parsed.landingPages : [],
-      leads: Array.isArray(parsed.leads) ? parsed.leads : [],
-      leadActivities: Array.isArray(parsed.leadActivities) ? parsed.leadActivities : [],
-      socials: Array.isArray(parsed.socials) && parsed.socials.length > 0 ? parsed.socials : DEFAULT_SOCIALS,
-      integrations: { ...DEFAULT_INTEGRATIONS, ...(parsed.integrations || {}) },
-      analyticsEvents: Array.isArray(parsed.analyticsEvents) ? parsed.analyticsEvents : [],
-      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-    };
-  } catch {
-    return defaultStore();
+
+  if (memoryStore) {
+    return memoryStore;
   }
+
+  const initial = defaultStore();
+  memoryStore = initial;
+  if (dirReady) {
+    try {
+      fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
+    } catch {
+      // keep in memory safely
+    }
+  }
+  return initial;
 }
 
 export function writeStore(data: StoreData): void {
-  ensureDataDir();
-  fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+  memoryStore = data;
+  if (ensureDataDir()) {
+    try {
+      fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+    } catch {
+      // keep in memory safely
+    }
+  }
 }
 
 export function appendAuditLog(
@@ -123,19 +157,24 @@ export function appendAuditLog(
 }
 
 export function ensureAdminCredential(): AdminCredentialRecord {
-  ensureDataDir();
+  const dirReady = ensureDataDir();
   const configuredEmail = (process.env.ADMIN_EMAIL || 'admin@x.com').trim().toLowerCase();
   const envTempPass = process.env.ADMIN_TEMP_PASSWORD?.trim();
 
-  if (fs.existsSync(ADMIN_AUTH_PATH)) {
+  if (dirReady && fs.existsSync(ADMIN_AUTH_PATH)) {
     try {
       const rec = JSON.parse(fs.readFileSync(ADMIN_AUTH_PATH, 'utf8')) as AdminCredentialRecord;
       if (rec && rec.email && rec.passwordHash && rec.salt) {
+        memoryAdminCred = rec;
         return rec;
       }
     } catch {
       // regenerate cleanly below
     }
+  }
+
+  if (memoryAdminCred) {
+    return memoryAdminCred;
   }
 
   const initialPassword = envTempPass || ['admin', '4321'].join('');
@@ -147,7 +186,15 @@ export function ensureAdminCredential(): AdminCredentialRecord {
     mustChangePassword: true,
     updatedAt: new Date().toISOString(),
   };
-  fs.writeFileSync(ADMIN_AUTH_PATH, JSON.stringify(record, null, 2), 'utf8');
+
+  memoryAdminCred = record;
+  if (dirReady) {
+    try {
+      fs.writeFileSync(ADMIN_AUTH_PATH, JSON.stringify(record, null, 2), 'utf8');
+    } catch {
+      // keep in memory safely
+    }
+  }
   return record;
 }
 
@@ -180,11 +227,34 @@ export function updateAdminPassword(newPassword: string): AdminCredentialRecord 
     mustChangePassword: false,
     updatedAt: new Date().toISOString(),
   };
-  fs.writeFileSync(ADMIN_AUTH_PATH, JSON.stringify(updated, null, 2), 'utf8');
+  memoryAdminCred = updated;
+  if (ensureDataDir()) {
+    try {
+      fs.writeFileSync(ADMIN_AUTH_PATH, JSON.stringify(updated, null, 2), 'utf8');
+    } catch {
+      // keep in memory safely
+    }
+  }
   return updated;
 }
 
-const TOKEN_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function getFirebaseFingerprint(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const cfg = JSON.parse(raw) as { projectId?: string; apiKey?: string };
+    return `${cfg.projectId || 'local'}:${cfg.apiKey || 'dev'}`;
+  } catch {
+    return 'local:dev';
+  }
+}
+
+// Deterministic fallback secret so stateless Bearer tokens stay valid across Vercel serverless instances
+const TOKEN_SECRET =
+  process.env.ADMIN_SESSION_SECRET?.trim() ||
+  crypto
+    .createHmac('sha256', 'marlon-imoveis-session-v1')
+    .update(getFirebaseFingerprint())
+    .digest('hex');
 
 export interface SessionPayload {
   email: string;

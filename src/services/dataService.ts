@@ -180,6 +180,10 @@ export async function loginAdminWithPassword(email: string, password: string): P
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password }),
   });
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Serviço de autenticação indisponível. Verifique o backend /api/admin/login.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || 'Credenciais inválidas.');
