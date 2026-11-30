@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { put } from '@vercel/blob';
 import { z } from 'zod';
@@ -32,7 +30,11 @@ import type {
   LeadStatus,
 } from '../types/realestate.ts';
 
-dotenv.config();
+try {
+  dotenv.config();
+} catch {
+  // Ignore missing .env in serverless environments
+}
 
 const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 const UPLOADS_DIR = IS_VERCEL
@@ -66,6 +68,33 @@ function ensureUploadsDir(): boolean {
   }
 }
 
+async function verifyFirebaseGoogleToken(token: string): Promise<string | null> {
+  const fbProjectId = readFirebaseProjectId();
+  if (!fbProjectId || fbProjectId === 'remixed-project-id') {
+    return null;
+  }
+  try {
+    const [{ getApp, getApps, initializeApp }, { getAuth: getAdminAuth }] = await Promise.all([
+      import('firebase-admin/app'),
+      import('firebase-admin/auth'),
+    ]);
+    if (!getApps().length) {
+      initializeApp({ projectId: fbProjectId });
+    }
+    const decoded = await getAdminAuth(getApp()).verifyIdToken(token);
+    if (
+      decoded.email &&
+      decoded.email_verified &&
+      ALLOWED_GOOGLE_ADMINS.has(decoded.email.toLowerCase())
+    ) {
+      return decoded.email;
+    }
+  } catch {
+    // Fall through
+  }
+  return null;
+}
+
 async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
@@ -81,21 +110,11 @@ async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunctio
     return;
   }
 
-  try {
-    if (getApps().length > 0) {
-      const decoded = await getAdminAuth(getApp()).verifyIdToken(token);
-      if (
-        decoded.email &&
-        decoded.email_verified &&
-        ALLOWED_GOOGLE_ADMINS.has(decoded.email.toLowerCase())
-      ) {
-        req.adminEmail = decoded.email;
-        next();
-        return;
-      }
-    }
-  } catch {
-    // Fall through to 401
+  const googleAdminEmail = await verifyFirebaseGoogleToken(token);
+  if (googleAdminEmail) {
+    req.adminEmail = googleAdminEmail;
+    next();
+    return;
   }
 
   res.status(401).json({ error: 'Sessão expirada ou sem permissão administrativa.' });
@@ -124,14 +143,15 @@ export function createApiApp(): Express {
   ensureUploadsDir();
   ensureAdminCredential();
 
-  const fbProjectId = readFirebaseProjectId();
-  if (fbProjectId && fbProjectId !== 'remixed-project-id' && !getApps().length) {
-    initializeApp({ projectId: fbProjectId });
-  }
-
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '16mb' }));
+  app.use((req, res, next) => {
+    if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+      next();
+      return;
+    }
+    express.json({ limit: '16mb' })(req, res, next);
+  });
 
   app.use('/uploads', (req, res) => {
     const cleanName = path.basename(req.path);
@@ -710,6 +730,13 @@ export function createApiApp(): Express {
     appendAuditLog(store, 'delete_lead', req.adminEmail || 'admin', 'leads', req.params.id);
     writeStore(store);
     res.json({ ok: true });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('API Error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Erro interno no servidor.' });
+    }
   });
 
   return app;
